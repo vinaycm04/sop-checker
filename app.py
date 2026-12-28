@@ -4,6 +4,7 @@ import numpy as np
 import streamlit as st
 from fastembed import TextEmbedding
 from pypdf import PdfReader
+from rank_bm25 import BM25Okapi
 
 SAMPLE_GUIDELINE = """
 2.16 Any deviation from established procedures should be documented and explained.
@@ -53,7 +54,35 @@ def embed(texts):
     return np.array(list(load_model().embed(texts)))
 
 
-# 4. The screen
+# 4. Keyword search
+STOP_WORDS = set("a about an and are as at be by can do does for from how in is it many must of on or say "
+                 "should that the their to was we what when which who with".split())
+
+
+def words(text):
+    found = re.findall(r"[a-z0-9]+(?:[-.][a-z0-9]+)*", text.lower())      # keeps F-12 and 6.13 whole
+    return [w.rstrip("s") if len(w) > 3 else w for w in found if w not in STOP_WORDS]
+
+
+def ranks(scores):
+    order = (-scores).argsort(kind="stable")
+    result = np.empty(len(scores))
+    result[order] = np.arange(1, len(scores) + 1)      # the best score gets rank 1
+    return result
+
+
+# 5. Hybrid search: join the two rankings
+def search(query, clauses, vectors, mode):
+    meaning = vectors @ embed([query])[0]
+    keyword = BM25Okapi([words(c["id"] + " " + c["text"]) for c in clauses]).get_scores(words(query))
+    if mode == "Meaning":
+        return meaning
+    if mode == "Keywords":
+        return keyword
+    return 1 / (60 + ranks(meaning)) + np.where(keyword > 0, 1 / (60 + ranks(keyword)), 0)
+
+
+# 6. The screen
 st.title("SOP checker for ICH guidelines")
 st.caption("Learning project. A score shows similar meaning. It does not show compliance.")
 
@@ -84,8 +113,10 @@ st.table([
 
 st.header("Ask a question")
 query = st.text_input("Your question", "How long do we keep batch records?")
+mode = st.radio("Search by", ["Hybrid", "Meaning", "Keywords"], horizontal=True)
 if query:
     everything = guideline + sop
-    query_scores = np.vstack([guideline_vectors, sop_vectors]) @ embed([query])[0]
-    for i in query_scores.argsort()[::-1][:3]:
-        st.write(f'**{everything[i]["id"]}** (score {query_scores[i]:.2f}): {everything[i]["text"]}')
+    results = search(query, everything, np.vstack([guideline_vectors, sop_vectors]), mode)
+    for i in (-results).argsort(kind="stable")[:3]:
+        if results[i] > 0:
+            st.write(f'**{everything[i]["id"]}**: {everything[i]["text"]}')
